@@ -34,13 +34,16 @@ pub use input::open_context_menu;
 pub(crate) use outline::{TextOnScreen, node_quad};
 use overlays::{accent, overlays};
 use render::{JobKey, request_render, shows};
+pub(crate) use rulers::RULER;
 pub use rulers::fmt;
 pub(crate) use rulers::{status_badge, status_label};
 pub mod board_bar;
 pub mod board_connect;
 pub mod board_facilitate;
 pub mod board_fit;
+pub mod board_mention;
 pub mod comments;
+pub(crate) mod crop_bar;
 pub mod cursors;
 pub mod frame_add;
 pub mod frame_labels;
@@ -51,6 +54,7 @@ pub(crate) mod ink_bar;
 pub mod live_text;
 pub mod measure_overlay;
 pub mod mind_handles;
+pub mod place_queue;
 pub mod proto_canvas;
 pub mod render_worker;
 pub(crate) mod selection_spacing;
@@ -60,6 +64,11 @@ pub mod widget_bar;
 
 pub struct CanvasState {
     pub rect: Rect,
+    /// The window's content rect at the last pass: a canvas that changes inside the same window
+    /// changed with the panels around it.
+    window: Rect,
+    /// The file ([`figcraft_engine::DocState::uid`]) and page drawn at the last pass.
+    shown: Option<(u64, NodeId)>,
     texture: Option<egui::TextureHandle>,
     tex_pixels: Option<Arc<egui::ColorImage>>,
     tex_view: Option<figcraft_render::View>,
@@ -118,6 +127,10 @@ pub struct CanvasState {
     zoom_drag: Option<Pos2>,
     /// The stamp wheel, while it is open (Y held on a board).
     pub wheel: Option<stamp_wheel::Wheel>,
+    /// An emote clicked on the wheel, streaming from the pointer while its button stays down.
+    pub emote_stream: Option<stamp_wheel::Stream>,
+    /// Images picked to place one at a time, while some wait ([`place_queue`]).
+    pub placing: Option<place_queue::Queue>,
     pub last_pointer: Option<Point>,
     /// The real pointer was over the canvas last frame (leaving it clears what it hovered).
     hovering: bool,
@@ -201,6 +214,8 @@ impl Default for CanvasState {
     fn default() -> Self {
         Self {
             rect: Rect::NOTHING,
+            window: Rect::NOTHING,
+            shown: None,
             texture: None,
             tex_pixels: None,
             tex_view: None,
@@ -230,6 +245,8 @@ impl Default for CanvasState {
             cursor: None,
             zoom_tool: None,
             wheel: None,
+            emote_stream: None,
+            placing: None,
             zoom_drag: None,
             last_pointer: None,
             hovering: false,
@@ -518,7 +535,8 @@ fn pointer_event(app: &FigApp, kind: PointerKind, pos: Pos2, m: &egui::Modifiers
         y: p.y,
         sx: f64::from(pos.x),
         sy: f64::from(pos.y),
-        shift: m.shift,
+        // Resizing the layer in crop mode keeps the aspect ratio chosen in its bar.
+        shift: m.shift || (app.canvas.crop_resize && app.ui.crop.is_some() && app.ui.crop_ratio.is_some()),
         alt: m.alt,
         // Crop mode, or a resize of the layer under a Crop image fill open in the colour picker
         // (#3347): resizing the layer crops it, as Cmd/Ctrl-resizing does (not while its points
@@ -540,6 +558,7 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     let rect = ui.max_rect();
     let old_rect = std::mem::replace(&mut app.canvas.rect, rect);
     let ctx = ui.ctx().clone();
+    let same_window = std::mem::replace(&mut app.canvas.window, ctx.content_rect()) == ctx.content_rect();
     let ppp = ctx.pixels_per_point();
     let resp = ui.interact(rect, ui.scope_id().with("canvas"), Sense::click_and_drag());
     // Tab is the focused canvas's (next layer, pick select) only while FigCraft's regions run; over
@@ -552,33 +571,64 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     }
     let key_box = app.ui.key_box;
     crate::a11y::canvas(&mut app.ui.nav, &resp, || key_box.map_or_else(|| describe(&app.session), describe_box));
+    let shown_before = app.canvas.shown.take();
+    let mut kept_in_place = None;
     if let Ok(ds) = app.session.ds_mut() {
+        // The same file and page as on the last pass: the old canvas showed this view.
+        let same_view = shown_before == Some((ds.uid, ds.page));
+        app.canvas.shown = Some((ds.uid, ds.page));
         let resized = (ds.view.vw - f64::from(rect.width())).abs() > 0.5 || (ds.view.vh - f64::from(rect.height())).abs() > 0.5;
-        // The first sizing after opening re-fits.
-        let first = ds.view.vw == 1200.0 && ds.view.vh == 800.0;
-        // While a button is held that went down on the canvas (a click that selects shows the
+        // This view was sized to the old canvas (not to a `view.set` size).
+        let laid_out =
+            same_view && (ds.view.vw - f64::from(old_rect.width())).abs() <= 0.5 && (ds.view.vh - f64::from(old_rect.height())).abs() <= 0.5;
+        // The first sizing after opening re-fits, once: the file keeps that it was sized, in
+        // whichever window it is drawn next.
+        let first = std::mem::take(&mut ds.fit_when_sized) && ds.view.vw == 1200.0 && ds.view.vh == 800.0;
+        // When a sidebar, the rail or another panel opens or closes in the same window, the page
+        // stays where it is on screen and the canvas only shows more or less of it. So does it
+        // while a button is held that went down on the canvas (a click that selects shows the
         // right panel, minimized, and a click that deselects hides it; the left panel and rail
-        // can appear too) the page point under a still pointer stays where it is: the gesture's
-        // own pointer events would otherwise map to another page point and the move handling
-        // would take that for a drag. `to_page` is `origin + (p - rect.min) / z` with
-        // `origin = c - vw / 2 / z`, so the centre moves by half the size change plus the
-        // rect's own move, over the zoom.
-        let held = resp.is_pointer_button_down_on() && !first && old_rect.is_finite();
+        // can appear too) even as the window changes: the gesture's own pointer events would
+        // otherwise map to another page point and the move handling would take that for a drag.
+        // `to_page` is `origin + (p - rect.min) / z` with `origin = c - vw / 2 / z`, so the
+        // centre moves by half the size change plus the rect's own move, over the zoom. Another
+        // file or page (a tab or page switched to) keeps its own view.
+        let in_place = same_view && ((same_window && laid_out) || resp.is_pointer_button_down_on()) && !first && old_rect.is_finite();
         let z = ds.view.zoom.max(1e-9);
         let (dw, dh) = if resized { (f64::from(rect.width()) - ds.view.vw, f64::from(rect.height()) - ds.view.vh) } else { (0.0, 0.0) };
         if resized {
-            // Otherwise keep the centre.
+            // A resized window keeps the centre.
             ds.view.vw = f64::from(rect.width());
             ds.view.vh = f64::from(rect.height());
             // A join link's layer (`&node=`) was selected before the canvas had a size: fit that.
-            if first && ds.fit_when_sized && !(std::mem::take(&mut ds.fit_selection_when_sized) && ds.zoom_to_selection()) {
+            if first && !(std::mem::take(&mut ds.fit_selection_when_sized) && ds.zoom_to_selection()) {
                 ds.zoom_to_fit();
             }
         }
-        if held {
-            ds.view.cx += (dw / 2.0 + f64::from(rect.min.x - old_rect.min.x)) / z;
-            ds.view.cy += (dh / 2.0 + f64::from(rect.min.y - old_rect.min.y)) / z;
+        if in_place {
+            let (dx, dy) = ((dw / 2.0 + f64::from(rect.min.x - old_rect.min.x)) / z, (dh / 2.0 + f64::from(rect.min.y - old_rect.min.y)) / z);
+            ds.view.cx += dx;
+            ds.view.cy += dy;
+            kept_in_place = Some((ds.uid, dx, dy));
         }
+    }
+    // Not a move of the user's: following a person or an agent goes on.
+    if let Some((uid, dx, dy)) = kept_in_place {
+        app.session.view_kept_in_place(uid, dx, dy);
+    }
+    // A board is never presented: its images are read by their alt text on the canvas itself, and
+    // its objects in reading order, at the view as just sized and corrected.
+    if crate::a11y::active(&ctx)
+        && let Ok(ds) = app.session.ds()
+        && figcraft_engine::board::is_board(&ds.doc)
+    {
+        let at = |x, y| {
+            let (sx, sy) = ds.view.page_to_screen(x, y);
+            pos2(rect.min.x + sx as f32, rect.min.y + sy as f32)
+        };
+        let place = |b: figcraft_geom::Rect| Rect::from_min_max(at(b.x0, b.y0), at(b.x1, b.y1));
+        crate::a11y::image_alts(ui, &ds.doc, ds.page, rect, place);
+        crate::a11y::board_objects(ui, &ds.doc, ds.page, &ds.selection, place);
     }
     // A label rename the press took the keyboard from commits first, not into a move it begins.
     crate::frame_labels::commit_released_rename(app, &ctx);
@@ -707,7 +757,9 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     crate::board_facilitate::badges(app, &painter);
     crate::board_bar::stamp_author(app, &painter, ctx.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p)));
     crate::stamp_wheel::emotes(app, &painter, &ctx);
+    crate::place_queue::draw(app, &painter);
     crate::board_bar::show(app, &ctx);
+    crop_bar::show(app, &ctx);
     crate::board_connect::show(app, &ctx);
     crate::board_fit::show(app, &ctx);
     crate::mind_handles::show(app, &ctx);
@@ -727,7 +779,9 @@ pub fn show(app: &mut FigApp, ui: &mut Ui, worker: &mut Worker) {
     let banners = rect.with_min_y(rect.min.y + crate::live::connection_banner(app, &ctx, rect));
     crate::live::spotlight_banner(app, &ctx, banners);
     crate::comments::popovers(app, &ctx);
+    crate::board_mention::show(app, &ctx);
     crate::versions::preview_banner(app, &ctx, banners);
+    crate::place_queue::banner(app, &ctx, banners);
     crate::branch_ui::banner(app, &ctx, banners);
     crate::dev_mode::focus_bar(app, &ctx, banners);
     // The cursor: the tool's, unless something on the canvas with its own has the pointer.

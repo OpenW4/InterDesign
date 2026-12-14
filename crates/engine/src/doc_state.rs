@@ -274,7 +274,8 @@ pub struct DocState {
     /// [`Self::open_page`]; not saved).
     pub(crate) page_views: BTreeMap<NodeId, (f64, f64, f64)>,
     /// The canvas fits the page's content when it first gets its size. Off when the view was
-    /// restored from where the file was left ([`Session::restore_view`]).
+    /// restored from where the file was left ([`Session::restore_view`]), and once a canvas has
+    /// sized it (in any window: it goes with the file).
     pub fit_when_sized: bool,
     /// When it does, the canvas fits the selection rather than the page: a join link named a layer
     /// to open on (`&node=`), selected before the canvas had its size.
@@ -443,10 +444,11 @@ impl DocState {
         Ok(stores)
     }
 
-    /// The selected ruler guide (its owner and index): it counts while no layer is selected and it
-    /// is still there on this page.
+    /// The selected ruler guide (its owner and index): it counts while no layer is selected, it is
+    /// still there on this page and the interface shows (hidden with the rulers, it can't be seen to
+    /// be deleted or nudged; it counts again once the interface is back).
     pub fn selected_guide(&self) -> Option<(NodeId, usize)> {
-        let (owner, i) = self.guide.filter(|_| self.selection.is_empty())?;
+        let (owner, i) = self.guide.filter(|_| self.selection.is_empty() && !self.view.ui_hidden)?;
         let on_page = owner == self.page || self.doc.top_level_frame(owner).is_some_and(|f| self.doc.ancestors(f).contains(&self.page));
         (on_page && guides::keeps_guides(&self.doc, owner) && self.doc.node(owner).is_some_and(|n| i < n.guides().len())).then_some((owner, i))
     }
